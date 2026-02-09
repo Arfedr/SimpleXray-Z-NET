@@ -134,9 +134,9 @@ android {
         variant.outputs.each { output ->
             def abiFilter = output.getFilter("ABI")
             if (abiFilter != null) {
-                output.outputFileName = "simplexray-${abiFilter}.apk"
+                output.outputFileName = "z-net-${abiFilter}.apk"
             } else {
-                output.outputFileName = "simplexray-universal.apk"
+                output.outputFileName = "z-net-universal.apk"
             }
         }
     }

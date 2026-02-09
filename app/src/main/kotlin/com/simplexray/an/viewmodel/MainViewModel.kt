@@ -26,6 +26,7 @@ import com.simplexray.an.common.ThemeMode
 import com.simplexray.an.data.source.FileManager
 import com.simplexray.an.prefs.Preferences
 import com.simplexray.an.service.TProxyService
+import com.simplexray.an.service.XrayNative
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -44,10 +45,8 @@ import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
-import java.io.BufferedReader
 import java.io.File
 import java.io.IOException
-import java.io.InputStreamReader
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
@@ -204,19 +203,14 @@ class MainViewModel(application: Application) :
     }
 
     private fun loadKernelVersion() {
-        val libraryDir = TProxyService.getNativeLibraryDir(application)
-        val xrayPath = "$libraryDir/libxray.so"
         try {
-            val process = Runtime.getRuntime().exec("$xrayPath -version")
-            val reader = BufferedReader(InputStreamReader(process.inputStream))
-            val firstLine = reader.readLine()
-            process.destroy()
+            val firstLine = XrayNative.version()
             _settingsState.value = _settingsState.value.copy(
                 info = _settingsState.value.info.copy(
                     kernelVersion = firstLine ?: "N/A"
                 )
             )
-        } catch (e: IOException) {
+        } catch (e: Exception) {
             Log.e(TAG, "Failed to get xray version", e)
             _settingsState.value = _settingsState.value.copy(
                 info = _settingsState.value.info.copy(

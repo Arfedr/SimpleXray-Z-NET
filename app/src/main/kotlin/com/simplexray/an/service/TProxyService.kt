@@ -22,6 +22,7 @@ import com.simplexray.an.R
 import com.simplexray.an.activity.MainActivity
 import com.simplexray.an.common.ConfigUtils
 import com.simplexray.an.common.ConfigUtils.extractPortsFromJson
+import com.simplexray.an.common.FileUtils
 import com.simplexray.an.data.source.LogFileManager
 import com.simplexray.an.prefs.Preferences
 import kotlinx.coroutines.CoroutineScope
@@ -29,15 +30,20 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.io.InputStreamReader
 import java.io.InterruptedIOException
+import java.io.RandomAccessFile
 import java.net.ServerSocket
 import kotlin.concurrent.Volatile
 import kotlin.system.exitProcess
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
 
 class TProxyService : VpnService() {
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -78,13 +84,13 @@ class TProxyService : VpnService() {
     }
 
     private lateinit var logFileManager: LogFileManager
-
-    @Volatile
-    private var xrayProcess: Process? = null
+    private var logTailJob: Job? = null
     private var tunFd: ParcelFileDescriptor? = null
 
     @Volatile
     private var reloadingRequested = false
+    @Volatile
+    private var userStopRequested = false
 
     override fun onCreate() {
         super.onCreate()
@@ -96,6 +102,7 @@ class TProxyService : VpnService() {
         val action = intent.action
         when (action) {
             ACTION_DISCONNECT -> {
+                userStopRequested = true
                 stopXray()
                 return START_NOT_STICKY
             }
@@ -105,7 +112,7 @@ class TProxyService : VpnService() {
                 if (prefs.disableVpn) {
                     Log.d(TAG, "Received RELOAD_CONFIG action (core-only mode)")
                     reloadingRequested = true
-                    xrayProcess?.destroy()
+                    XrayNative.stop()
                     serviceScope.launch { runXrayProcess() }
                     return START_STICKY
                 }
@@ -115,7 +122,7 @@ class TProxyService : VpnService() {
                 }
                 Log.d(TAG, "Received RELOAD_CONFIG action.")
                 reloadingRequested = true
-                xrayProcess?.destroy()
+                XrayNative.stop()
                 serviceScope.launch { runXrayProcess() }
                 return START_STICKY
             }
@@ -171,87 +178,197 @@ class TProxyService : VpnService() {
     }
 
     private fun runXrayProcess() {
-        var currentProcess: Process? = null
         try {
             Log.d(TAG, "Attempting to start xray process.")
-            val libraryDir = getNativeLibraryDir(applicationContext)
+            Log.d(TAG, "ABI list: " + Build.SUPPORTED_ABIS.joinToString(","))
+            Log.d(TAG, "filesDir: ${filesDir.absolutePath}")
             val prefs = Preferences(applicationContext)
             val selectedConfigPath = prefs.selectedConfigPath ?: return
-            val xrayPath = "$libraryDir/libxray.so"
+            if (!File(selectedConfigPath).exists()) {
+                Log.e(TAG, "Selected config not found at $selectedConfigPath")
+                appendLogLine("Selected config not found at $selectedConfigPath")
+                return
+            }
             val configContent = File(selectedConfigPath).readText()
             val apiPort = findAvailablePort(extractPortsFromJson(configContent)) ?: return
             prefs.apiPort = apiPort
             Log.d(TAG, "Found and set API port: $apiPort")
+            userStopRequested = false
 
-            val processBuilder = getProcessBuilder(xrayPath)
-            currentProcess = processBuilder.start()
-            this.xrayProcess = currentProcess
-
-            Log.d(TAG, "Writing config to xray stdin from: $selectedConfigPath")
-            val injectedConfigContent =
+            val injectedConfigContent = try {
                 ConfigUtils.injectStatsService(prefs, configContent)
-            currentProcess.outputStream.use { os ->
-                os.write(injectedConfigContent.toByteArray())
-                os.flush()
+            } catch (e: JSONException) {
+                Log.e(TAG, "Failed to parse config JSON", e)
+                appendLogLine("Not a valid Xray config (invalid JSON).")
+                return
+            }
+            val currentConfigFile = File(filesDir, "current.json")
+            val geoFiles = FileUtils.ensureGeoFiles(this)
+            val withGeo = injectGeoPathsIfPresent(injectedConfigContent, geoFiles)
+            val logFile = File(filesDir, "xray_stdout.log")
+            val withLogs = injectLogPaths(withGeo, logFile)
+
+            val validation = validateXrayConfig(withLogs)
+            if (!validation.isValid) {
+                Log.e(TAG, "Not a valid Xray config. Missing inbounds/outbounds.")
+                appendLogLine("Not a valid Xray config. Missing inbounds/outbounds.")
+                return
             }
 
-            val inputStream = currentProcess.inputStream
-            val reader = BufferedReader(InputStreamReader(inputStream))
-            var line: String
-            Log.d(TAG, "Reading xray process output.")
-            while ((reader.readLine().also { line = it }) != null) {
-                logFileManager.appendLog(line)
-                synchronized(logBroadcastBuffer) {
-                    logBroadcastBuffer.add(line)
-                    if (!handler.hasCallbacks(broadcastLogsRunnable)) {
-                        handler.postDelayed(broadcastLogsRunnable, BROADCAST_DELAY_MS)
-                    }
-                }
+            currentConfigFile.writeText(withLogs)
+            Log.d(TAG, "Using config file: ${currentConfigFile.absolutePath}")
+            val sizeBytes = currentConfigFile.length()
+            val sha256 = FileUtils.sha256(currentConfigFile)
+            Log.d(TAG, "current.json size=$sizeBytes sha256=$sha256")
+            Log.d(TAG, "Config snippet (redacted): ${validation.snippet}")
+            Log.d(TAG, "Xray version: " + XrayNative.version())
+
+            logFile.parentFile?.mkdirs()
+            if (!logFile.exists()) logFile.createNewFile()
+            startLogTailer(logFile)
+
+            Log.d(TAG, "XrayNative.start config=${currentConfigFile.absolutePath} assetDir=${filesDir.absolutePath}")
+            val started = XrayNative.start(currentConfigFile.absolutePath, filesDir.absolutePath)
+            if (!started) {
+                Log.e(TAG, "Failed to start Xray via JNI.")
+                appendLogLine("Failed to start Xray via JNI.")
+                stopXray()
+                return
             }
-            Log.d(TAG, "xray process output stream finished.")
+            prefs.connectedAtMs = System.currentTimeMillis()
+            reloadingRequested = false
+            appendLogLine("Xray started via JNI. Log file: ${logFile.absolutePath}")
         } catch (e: InterruptedIOException) {
             Log.d(TAG, "Xray process reading interrupted.")
         } catch (e: Exception) {
             Log.e(TAG, "Error executing xray", e)
-        } finally {
-            Log.d(TAG, "Xray process task finished.")
-            if (reloadingRequested) {
-                Log.d(TAG, "Xray process stopped due to configuration reload.")
-                reloadingRequested = false
-            } else {
-                Log.d(TAG, "Xray process exited unexpectedly or due to stop request. Stopping VPN.")
-                stopXray()
-            }
-            if (this.xrayProcess === currentProcess) {
-                this.xrayProcess = null
-            } else {
-                Log.w(TAG, "Finishing task for an old xray process instance.")
-            }
         }
-    }
-
-    private fun getProcessBuilder(xrayPath: String): ProcessBuilder {
-        val filesDir = applicationContext.filesDir
-        val command: MutableList<String> = mutableListOf(xrayPath)
-        val processBuilder = ProcessBuilder(command)
-        val environment = processBuilder.environment()
-        environment["XRAY_LOCATION_ASSET"] = filesDir.path
-        processBuilder.directory(filesDir)
-        processBuilder.redirectErrorStream(true)
-        return processBuilder
     }
 
     private fun stopXray() {
         Log.d(TAG, "stopXray called with keepExecutorAlive=" + false)
-        serviceScope.cancel()
-        Log.d(TAG, "CoroutineScope cancelled.")
+        serviceScope.coroutineContext.cancelChildren()
+        Log.d(TAG, "CoroutineScope children cancelled.")
 
-        xrayProcess?.destroy()
-        xrayProcess = null
-        Log.d(TAG, "xrayProcess reference nulled.")
+        stopLogTailer()
+        XrayNative.stop()
+        Preferences(this).connectedAtMs = 0L
 
         Log.d(TAG, "Calling stopService (stopping VPN).")
         stopService()
+    }
+
+    private fun appendLogLine(line: String) {
+        logFileManager.appendLog(line)
+        synchronized(logBroadcastBuffer) {
+            logBroadcastBuffer.add(line)
+            if (!handler.hasCallbacks(broadcastLogsRunnable)) {
+                handler.postDelayed(broadcastLogsRunnable, BROADCAST_DELAY_MS)
+            }
+        }
+    }
+
+    private fun validateXrayConfig(configContent: String): ValidationResult {
+        return try {
+            val json = JSONObject(configContent)
+            val inbounds = json.optJSONArray("inbounds") ?: JSONArray()
+            val outbounds = json.optJSONArray("outbounds") ?: JSONArray()
+            val isValid = inbounds.length() > 0 && outbounds.length() > 0
+            Log.d(TAG, "Config keys: inbounds=${inbounds.length()} outbounds=${outbounds.length()}")
+            ValidationResult(isValid, redactSnippet(configContent))
+        } catch (e: JSONException) {
+            Log.e(TAG, "Invalid JSON config", e)
+            ValidationResult(false, redactSnippet(configContent))
+        }
+    }
+
+    private fun injectGeoPathsIfPresent(
+        configContent: String,
+        geoFiles: FileUtils.GeoFiles
+    ): String {
+        val usesGeo = configContent.contains("geoip:") || configContent.contains("geosite:")
+        val hasRouting = try {
+            JSONObject(configContent).has("routing")
+        } catch (e: JSONException) {
+            false
+        }
+        if (!usesGeo && !hasRouting) {
+            return configContent
+        }
+        Log.d(TAG, "Config uses geoip/geosite rules, ensuring absolute paths in routing.")
+        return try {
+            val json = JSONObject(configContent)
+            val routing = json.optJSONObject("routing") ?: JSONObject()
+            routing.put("geoip", geoFiles.geoip.absolutePath)
+            routing.put("geosite", geoFiles.geosite.absolutePath)
+            if (!json.has("routing")) {
+                json.put("routing", routing)
+            }
+            json.toString(2)
+        } catch (e: JSONException) {
+            Log.e(TAG, "Failed to inject geo paths, using original config", e)
+            configContent
+        }
+    }
+
+    private fun redactSnippet(configContent: String): String {
+        val compact = configContent.replace("\n", " ").replace("\r", " ").trim()
+        val snippet = compact.take(200)
+        val redacted = snippet.replace(
+            Regex("\"(password|passwd|psk|secret|key|uuid|token)\"\\s*:\\s*\"[^\"]*\""),
+            "\"$1\":\"***\""
+        )
+        return redacted
+    }
+
+    private data class ValidationResult(val isValid: Boolean, val snippet: String)
+
+    private fun injectLogPaths(configContent: String, logFile: File): String {
+        return try {
+            val json = JSONObject(configContent)
+            val logObj = json.optJSONObject("log") ?: JSONObject()
+            logObj.put("access", logFile.absolutePath)
+            logObj.put("error", logFile.absolutePath)
+            if (!logObj.has("loglevel")) {
+                logObj.put("loglevel", "info")
+            }
+            json.put("log", logObj)
+            json.toString(2)
+        } catch (e: JSONException) {
+            Log.e(TAG, "Failed to inject log paths", e)
+            configContent
+        }
+    }
+
+    private fun startLogTailer(logFile: File) {
+        stopLogTailer()
+        logTailJob = serviceScope.launch {
+            var offset = 0L
+            while (true) {
+                try {
+                    if (logFile.exists()) {
+                        RandomAccessFile(logFile, "r").use { raf ->
+                            if (offset > raf.length()) offset = 0L
+                            raf.seek(offset)
+                            var line: String?
+                            while (raf.readLine().also { line = it } != null) {
+                                val text = line ?: continue
+                                appendLogLine(text)
+                            }
+                            offset = raf.filePointer
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error tailing xray log", e)
+                }
+                delay(1000)
+            }
+        }
+    }
+
+    private fun stopLogTailer() {
+        logTailJob?.cancel()
+        logTailJob = null
     }
 
     private fun startService() {

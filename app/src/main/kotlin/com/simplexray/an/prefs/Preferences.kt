@@ -288,6 +288,12 @@ class Preferences(context: Context) {
             setValueInProvider(API_PORT, port.toString())
         }
 
+    var connectedAtMs: Long
+        get() = getPrefData(CONNECTED_AT_MS).first?.toLongOrNull() ?: 0L
+        set(value) {
+            setValueInProvider(CONNECTED_AT_MS, value.toString())
+        }
+
     var bypassSelectedApps: Boolean
         get() = getBooleanPref(BYPASS_SELECTED_APPS, false)
         set(enable) {
@@ -328,6 +334,7 @@ class Preferences(context: Context) {
         const val API_PORT: String = "ApiPort"
         const val BYPASS_SELECTED_APPS: String = "BypassSelectedApps"
         const val THEME: String = "Theme"
+        const val CONNECTED_AT_MS: String = "ConnectedAtMs"
         private const val TAG = "Preferences"
     }
 }
